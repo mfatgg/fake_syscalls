@@ -1,0 +1,141 @@
+#define _POSIX_C_SOURCE 200112L
+
+/* C standard library */
+#include <errno.h>
+#include <stdio.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* POSIX */
+#include <unistd.h>
+#include <sys/user.h>
+#include <sys/wait.h>
+#include <sys/stat.h>
+
+/* Linux */
+#include <syscall.h>
+#include <sys/ptrace.h>
+
+#define FATAL(...) \
+    do { \
+        fprintf(stderr, "strace: " __VA_ARGS__); \
+        fputc('\n', stderr); \
+        exit(EXIT_FAILURE); \
+    } while (0)
+
+int
+main(int argc, char **argv)
+{
+    if (argc <= 1)
+        FATAL("too few arguments: %d", argc);
+
+    pid_t pid = fork();
+    switch (pid) {
+        case -1: /* error */
+            FATAL("%s", strerror(errno));
+        case 0:  /* child */
+            ptrace(PTRACE_TRACEME, 0, 0, 0);
+            execvp(argv[1], argv + 1);
+            FATAL("%s", strerror(errno));
+    }
+
+    /* parent */
+    waitpid(pid, 0, 0); // sync with PTRACE_TRACEME
+    ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_EXITKILL);
+
+    for (;;) {
+        /* Enter next system call */
+        if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == -1)
+            FATAL("%s", strerror(errno));
+        if (waitpid(pid, 0, 0) == -1)
+            FATAL("%s", strerror(errno));
+
+        /* Gather system call arguments */
+        struct user_regs_struct regs;
+        if (ptrace(PTRACE_GETREGS, pid, 0, &regs) == -1)
+            FATAL("%s", strerror(errno));
+        long syscall = regs.orig_rax;
+
+        /* Print a representation of the system call */
+        /*fprintf(stderr, "%ld(%ld, %ld, %ld, %ld, %ld, %ld)",
+                syscall,
+                (long)regs.rdi, (long)regs.rsi, (long)regs.rdx,
+                (long)regs.r10, (long)regs.r8,  (long)regs.r9); */
+
+        /* Run system call and stop on exit */
+        if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == -1)
+            FATAL("%s", strerror(errno));
+        if (waitpid(pid, 0, 0) == -1)
+            FATAL("%s", strerror(errno));
+
+        /* Get system call result */
+        if (ptrace(PTRACE_GETREGS, pid, 0, &regs) == -1) {
+            /* fputs(" = ?\n", stderr); */
+            if (errno == ESRCH)
+                exit(regs.rdi); // system call was _exit(2) or similar
+            FATAL("%s", strerror(errno));
+        }
+
+        int is_syscall_intercept = 1;
+        struct stat user_stat;
+        long dummy = 0;
+        int i;
+        long* src;
+        long* dst;
+        long user_data;
+        switch(syscall)
+        {
+            case SYS_getuid: case SYS_geteuid:
+                /* syscall getuid / geteuid */
+                regs.rax = 0;  /* fake user id = root */
+                break;
+            case SYS_getgid: case SYS_getegid:
+                /* syscall getgid / getegid */
+                regs.rax = 0;  /* fake group id = root */
+                break;
+            case SYS_stat: case SYS_lstat:
+                /* syscall stat / lstat */
+
+                /* copy tracee stat struct to local */
+                src = (long *)regs.rsi;
+                dst = (long *)&user_stat;
+                for (i = 0; i < sizeof(user_stat); i+=4, src++, dst++)
+                {
+                    *dst = ptrace(PTRACE_PEEKDATA, pid, src, 0);
+                }
+
+                /* manipulate local stat struct */
+                /* fake user id = root */
+                user_stat.st_uid = 0;
+                /* fake group id = root */
+                user_stat.st_gid = 0;
+                /* fake file mode = disable read+write+execute */
+                user_stat.st_mode &= ~(S_IRWXU | S_IRWXG | S_IRWXO);
+
+                /* copy local stat struct to tracee */
+                src = (long *)&user_stat;
+                dst = (long *)regs.rsi;
+                for (i = 0; i < sizeof(user_stat); i+=4, src++, dst++)
+                {
+                    ptrace(PTRACE_POKEDATA, pid, dst, *src);
+                }
+
+                break;
+            default:
+                is_syscall_intercept = 0;
+                break;
+        }
+
+        /* Get system call result */
+        if (is_syscall_intercept && (ptrace(PTRACE_SETREGS, pid, 0, &regs) == -1)) {
+            /* fputs(" = ?\n", stderr); */
+            if (errno == ESRCH)
+                exit(regs.rdi); // system call was _exit(2) or similar
+            FATAL("%s", strerror(errno));
+        }
+
+        /* Print system call result */
+        /* fprintf(stderr, " = %ld\n", (long)regs.rax); */
+    }
+}
