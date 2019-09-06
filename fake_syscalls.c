@@ -31,10 +31,10 @@ typedef struct {
     uid_t uid;
     gid_t gid;
     char redirect[MAXFILENAME];
-} FileManipulation;
+} FakeStat;
 
 typedef struct LinkedList {
-    FileManipulation data;
+    FakeStat data;
     struct LinkedList *next;
 } LinkedList;
 
@@ -42,13 +42,14 @@ typedef LinkedList *node;
 
 node create_node() {
     node temp;
-    temp = (node)malloc(sizeof(FileManipulation));
+    temp = (node)malloc(sizeof(FakeStat));
     temp->next = NULL;
     return temp;
 }
 
-node add_node(node head, FileManipulation value) {
+node add_node(node head, FakeStat value) {
     node temp, p;
+    printf("add_node:  head=%lu\n", (long int)head);
     temp = create_node();
     temp->data = value;
     if(head == NULL) {
@@ -61,7 +62,6 @@ node add_node(node head, FileManipulation value) {
         }
         p->next = temp;
     }
-    printf("add_node:  head=%lu", (long int)head);
     return head;
 }
 
@@ -82,7 +82,7 @@ void print_help(void)
 #define FIELD_FILEUID 2
 #define FIELD_FILEGID 3
 #define FIELD_FILEREDIRECT 4
-int parse_file_manipulation(const char *filename, node head)
+node parse_file_manipulation(const char *filename, node head)
 {
     FILE *fp;
     char str[MAXLINE];
@@ -90,12 +90,12 @@ int parse_file_manipulation(const char *filename, node head)
     int i, field, idx;
     int end_of_field, next_line, success;
     char previous_char;
-    FileManipulation manipulate;
+    FakeStat fake_stat;
 
     fp = fopen(filename, "r");
     if (fp == NULL) {
         printf("Could not open file %s\n", filename);
-        return 1;
+        return NULL;
     }
     while (fgets(str, MAXLINE, fp) != NULL) {
         field = 0;
@@ -104,49 +104,52 @@ int parse_file_manipulation(const char *filename, node head)
         next_line = 0;
         idx = 0;
         success = 0;
-        manipulate.name[0] = 0;
-        manipulate.mode = 0;
-        manipulate.uid = 0;
-        manipulate.gid = 0;
-        manipulate.redirect[0] = 0;
+        fake_stat.name[0] = 0;
+        fake_stat.mode = 0;
+        fake_stat.uid = 0;
+        fake_stat.gid = 0;
+        fake_stat.redirect[0] = 0;
         for (i = 0; i < sizeof(str); i++) {
             switch(str[i]) {
-                case 0: case '#':
+                case 0: case '#': case '\n': case '\r':
                     end_of_field = 1;
                     next_line = 1;
                     break;
                 case ' ': case '\t':
                     if (i && (previous_char != ' ') && (previous_char != '\t'))
                         end_of_field = 1;
-                        field++;
                     break;
                 default:
                     param[idx++] = str[i];
                     break;
             }
             if (end_of_field && idx) {
-                printf("end of line: field=%d  idx=%d\n", field, idx);
+                /* printf("end of line: field=%d  idx=%d\n", field, idx); */
                 param[idx] = 0;  /* mark end of string */
-                success = 1;
                 switch (field) {
                     case FIELD_FILENAME:
-                        strncpy(manipulate.name, param, MAXFILENAME);
+                        strncpy(fake_stat.name, param, MAXFILENAME);
+                        printf("FIELD_FILENAME:  param=%s\n", param);
+                        success = 1;
                         break;
                     case FIELD_FILEMODE:
-                        manipulate.mode = atoi(param);
+                        printf("FIELD_FILEMODE:  param=%s\n", param);
+                        fake_stat.mode = strtol(param, NULL, 8);
                         break;
                     case FIELD_FILEUID:
-                        manipulate.uid = atoi(param);
+                        fake_stat.uid = atoi(param);
                         break;
                     case FIELD_FILEGID:
-                        manipulate.gid = atoi(param);
+                        fake_stat.gid = atoi(param);
                         break;
                     case FIELD_FILEREDIRECT:
-                        strncpy(manipulate.redirect, param, MAXFILENAME);
+                        strncpy(fake_stat.redirect, param, MAXFILENAME);
                         break;
                     default:
                         break;
                 }
+                field++;
+                idx=0;
             }
             previous_char = str[i];
             if (next_line)
@@ -154,11 +157,11 @@ int parse_file_manipulation(const char *filename, node head)
         }
         if (success) {
             /* add filled struct to linked list */
-            head = add_node(head, manipulate);
+            head = add_node(head, fake_stat);
         }
     }
     fclose(fp);
-    return 0;
+    return head;
 }
 
 
@@ -168,10 +171,10 @@ main(int argc, char **argv)
 {
     int opt;
 
-    int has_uid, has_gid, has_file_manipulation = 0;
-    int uid, gid;
-    char filename_file_manipulation[MAXFILENAME];
-    node file_manipulation = NULL;
+    int has_fake_uid, has_fake_gid, has_fake_stat = 0;
+    int fake_uid, fake_gid;
+    char fake_stat_paramfile[MAXFILENAME];
+    node fake_stat_list = NULL;
 
     // put ':' in the starting of the
     // string so that program can
@@ -182,25 +185,27 @@ main(int argc, char **argv)
                 printf("option: %c\n", opt);
                 break;
             case 'u':
-                uid = atoi(optarg);
-                has_uid = 1;
-                printf("user id: %d\n", uid);
+                fake_uid = atoi(optarg);
+                has_fake_uid = 1;
+                printf("user id: %d\n", fake_uid);
                 break;
             case 'g':
-                gid = atoi(optarg);
-                has_gid = 1;
-                printf("group id: %d\n", gid);
+                fake_gid = atoi(optarg);
+                has_fake_gid = 1;
+                printf("group id: %d\n", fake_gid);
                 break;
             case 'f':
-                strncpy(filename_file_manipulation, optarg, MAXFILENAME);
-                has_file_manipulation = 1;
-                printf("filename for file manipulation: %s\n", filename_file_manipulation);
-                parse_file_manipulation(filename_file_manipulation, file_manipulation);
+                strncpy(fake_stat_paramfile, optarg, MAXFILENAME);
+                has_fake_stat = 1;
+                printf("filename for file manipulation: %s\n", fake_stat_paramfile);
+                fake_stat_list = parse_file_manipulation(fake_stat_paramfile, fake_stat_list);
+                printf("main:  head=%lu\n", (long int)fake_stat_list);
 
                 node p;
-                p = file_manipulation;
+                p = fake_stat_list;
                 while(p != NULL) {
-                    printf("manipulation: filename=%s\n", p->data.name);
+                    printf("manipulation: filename=%s uid=%d gid=%d mode=%o\n",
+                           p->data.name, p->data.uid, p->data.gid, p->data.mode);
                     p = p->next;
                 }
                 break;
@@ -278,28 +283,28 @@ main(int argc, char **argv)
         switch (syscall) {
             case SYS_getuid: case SYS_geteuid:
                 /* syscall getuid / geteuid */
-                if (has_uid) {
-                    regs.rax = uid;  /* fake user id = root */
+                if (has_fake_uid) {
+                    regs.rax = fake_uid;  /* fake user id = root */
                     is_syscall_intercept = 1;
                 }
                 break;
             case SYS_getgid: case SYS_getegid:
                 /* syscall getgid / getegid */
-                if (has_gid) {
-                    regs.rax = gid;  /* fake group id = root */
+                if (has_fake_gid) {
+                    regs.rax = fake_gid;  /* fake group id = root */
                     is_syscall_intercept = 1;
                 }
                 break;
             case SYS_stat: case SYS_lstat:
                 /* syscall stat / lstat */
-                if (has_file_manipulation) {
+                if (has_fake_stat) {
                     /* copy tracee stat struct to local */
                     src = (long *)regs.rsi;
                     dst = (long *)&user_stat;
                     for (i = 0; i < sizeof(user_stat); i+=4, src++, dst++)
                         *dst = ptrace(PTRACE_PEEKDATA, pid, src, 0);
 
-                    /* manipulate local stat struct */
+                    /* fake_stat local stat struct */
                     /* fake user id = root */
                     user_stat.st_uid = 0;
                     /* fake group id = root */
