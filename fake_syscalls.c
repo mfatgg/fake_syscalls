@@ -16,22 +16,31 @@
 /* Linux */
 #include <syscall.h>
 #include <sys/ptrace.h>
+#include <sys/reg.h>
+#include <linux/limits.h>
 
 #define FATAL(...) \
     do { \
-        fprintf(stderr, "strace: " __VA_ARGS__); \
-        fputc('\n', stderr); \
-        exit(EXIT_FAILURE); \
+        if (errno == 0) { \
+            exit(EXIT_SUCCESS); \
+        } else if (errno == ESRCH) { \
+            exit(EXIT_FAILURE); \
+        } else { \
+            fprintf(stderr, "fake_syscalls: " __VA_ARGS__); \
+            fprintf(stderr, "  errno=%d", errno); \
+            fputc('\n', stderr); \
+            exit(EXIT_FAILURE); \
+        } \
     } while (0)
 
-#define MAXFILENAME 256
 typedef struct {
-    char name[MAXFILENAME];
+    char path[PATH_MAX];
     mode_t mode;
     uid_t uid;
     gid_t gid;
-    char redirect[MAXFILENAME];
+    char redirect[PATH_MAX];
 } FakeStat;
+static const FakeStat empty_fake_stat;
 
 typedef struct LinkedList {
     FakeStat data;
@@ -49,7 +58,6 @@ node create_node() {
 
 node add_node(node head, FakeStat value) {
     node temp, p;
-    printf("add_node:  head=%lu\n", (long int)head);
     temp = create_node();
     temp->data = value;
     if(head == NULL) {
@@ -76,8 +84,8 @@ void print_help(void)
     return;
 }
 
-#define MAXLINE 1000
-#define FIELD_FILENAME 0
+#define LINE_MAX (2*PATH_MAX + 100)
+#define FIELD_FILEPATH 0
 #define FIELD_FILEMODE 1
 #define FIELD_FILEUID 2
 #define FIELD_FILEGID 3
@@ -85,11 +93,11 @@ void print_help(void)
 node parse_file_manipulation(const char *filename, node head)
 {
     FILE *fp;
-    char str[MAXLINE];
-    char param[MAXFILENAME];
-    int i, field, idx;
-    int end_of_field, next_line, success;
-    char previous_char;
+    char str[LINE_MAX];
+    char param[PATH_MAX];
+    int i, field_nr, idx;
+    int field_start_found, field_end_found, field_char_found;
+    int quote_active, next_line, success;
     FakeStat fake_stat;
 
     fp = fopen(filename, "r");
@@ -97,61 +105,69 @@ node parse_file_manipulation(const char *filename, node head)
         printf("Could not open file %s\n", filename);
         return NULL;
     }
-    while (fgets(str, MAXLINE, fp) != NULL) {
-        field = 0;
-        previous_char = 0;
-        end_of_field = 0;
+    while (fgets(str, LINE_MAX, fp) != NULL) {
+        field_nr = 0;
+        field_start_found = 0;
+        field_end_found = 0;
+        field_char_found = 0;
         next_line = 0;
+        quote_active = 0;
         idx = 0;
         success = 0;
-        fake_stat.name[0] = 0;
-        fake_stat.mode = 0;
-        fake_stat.uid = 0;
-        fake_stat.gid = 0;
-        fake_stat.redirect[0] = 0;
+        fake_stat = empty_fake_stat;
         for (i = 0; i < sizeof(str); i++) {
             switch(str[i]) {
                 case 0: case '#': case '\n': case '\r':
-                    end_of_field = 1;
+                    field_end_found = 1;
                     next_line = 1;
                     break;
+                case '"':
+                    quote_active = ~quote_active;
+                    break;
                 case ' ': case '\t':
-                    if (i && (previous_char != ' ') && (previous_char != '\t'))
-                        end_of_field = 1;
+                    if (!quote_active)
+                        field_end_found = 1;
+                    else
+                        field_char_found = 1;
                     break;
                 default:
-                    param[idx++] = str[i];
+                    field_char_found = 1;
                     break;
             }
-            if (end_of_field && idx) {
+            if (field_char_found) {
+                field_start_found = 1;
+                field_end_found = 0;
+                param[idx++] = str[i];
+                field_char_found = 0;
+            }
+            if (field_start_found && field_end_found) {
                 /* printf("end of line: field=%d  idx=%d\n", field, idx); */
                 param[idx] = 0;  /* mark end of string */
-                switch (field) {
-                    case FIELD_FILENAME:
-                        strncpy(fake_stat.name, param, MAXFILENAME);
-                        printf("FIELD_FILENAME:  param=%s\n", param);
+                switch (field_nr) {
+                    case FIELD_FILEPATH:
+                        strncpy(fake_stat.path, param, PATH_MAX);
                         success = 1;
                         break;
                     case FIELD_FILEMODE:
-                        printf("FIELD_FILEMODE:  param=%s\n", param);
                         fake_stat.mode = strtol(param, NULL, 8);
                         break;
                     case FIELD_FILEUID:
-                        fake_stat.uid = atoi(param);
+                        fake_stat.uid = strtol(param, NULL, 10);
                         break;
                     case FIELD_FILEGID:
-                        fake_stat.gid = atoi(param);
+                        fake_stat.gid = strtol(param, NULL, 10);
                         break;
                     case FIELD_FILEREDIRECT:
-                        strncpy(fake_stat.redirect, param, MAXFILENAME);
+                        strncpy(fake_stat.redirect, param, PATH_MAX);
                         break;
                     default:
                         break;
                 }
-                field++;
-                idx=0;
+                field_nr++;
+                idx = 0;
+                field_start_found = 0;
+                field_end_found = 0;
             }
-            previous_char = str[i];
             if (next_line)
                 break;
         }
@@ -164,6 +180,58 @@ node parse_file_manipulation(const char *filename, node head)
     return head;
 }
 
+static void read_path(pid_t child, char *path, int register_nr_for_path)
+{
+    char *child_addr;
+    int i;
+
+    child_addr = (char *) ptrace(PTRACE_PEEKUSER, child, sizeof(long)*register_nr_for_path, 0);
+
+    do {
+        long val;
+        char *p;
+
+        val = ptrace(PTRACE_PEEKTEXT, child, child_addr, NULL);
+        if (val == -1) {
+            FATAL("PTRACE_PEEKTEXT error: %s", strerror(errno));
+        }
+        child_addr += sizeof (long);
+
+        p = (char *) &val;
+        for (i = 0; i < sizeof (long); ++i, ++path) {
+            *path = *p++;
+            if (*path == '\0') break;
+        }
+    } while (i == sizeof (long));
+
+}
+
+static void redirect_path(pid_t child, const char *path, int register_nr_for_path)
+{
+    char *stack_addr, *path_addr;
+
+    stack_addr = (char *) ptrace(PTRACE_PEEKUSER, child, sizeof(long)*RSP, 0);
+    /* Move further of red zone and make sure we have space for the file name */
+    stack_addr -= 128 + PATH_MAX;
+    path_addr = stack_addr;
+
+    /* Write new file in lower part of the stack */
+    do {
+        int i;
+        char val[sizeof (long)];
+
+        for (i = 0; i < sizeof (long); ++i, ++path) {
+            val[i] = *path;
+            if (*path == '\0') break;
+        }
+
+        ptrace(PTRACE_POKETEXT, child, stack_addr, *(long *) val);
+        stack_addr += sizeof (long);
+    } while (*path);
+
+    /* Change argument to open */
+    ptrace(PTRACE_POKEUSER, child, sizeof(long)*register_nr_for_path, path_addr);
+}
 
 
 int
@@ -171,10 +239,12 @@ main(int argc, char **argv)
 {
     int opt;
 
-    int has_fake_uid, has_fake_gid, has_fake_stat = 0;
+    int has_verbose = 0, has_fake_uid = 0, has_fake_gid = 0, has_fake_stat = 0;
     int fake_uid, fake_gid;
-    char fake_stat_paramfile[MAXFILENAME];
+    char fake_stat_paramfile[PATH_MAX];
     node fake_stat_list = NULL;
+    int fake_stat_match_found = 0;
+    node fake_stat_match = NULL;
 
     // put ':' in the starting of the
     // string so that program can
@@ -183,6 +253,7 @@ main(int argc, char **argv)
         switch(opt) {
             case 'v':
                 printf("option: %c\n", opt);
+                has_verbose = 1;
                 break;
             case 'u':
                 fake_uid = atoi(optarg);
@@ -195,18 +266,19 @@ main(int argc, char **argv)
                 printf("group id: %d\n", fake_gid);
                 break;
             case 'f':
-                strncpy(fake_stat_paramfile, optarg, MAXFILENAME);
+                strncpy(fake_stat_paramfile, optarg, PATH_MAX);
                 has_fake_stat = 1;
                 printf("filename for file manipulation: %s\n", fake_stat_paramfile);
                 fake_stat_list = parse_file_manipulation(fake_stat_paramfile, fake_stat_list);
-                printf("main:  head=%lu\n", (long int)fake_stat_list);
-
-                node p;
-                p = fake_stat_list;
-                while(p != NULL) {
-                    printf("manipulation: filename=%s uid=%d gid=%d mode=%o\n",
-                           p->data.name, p->data.uid, p->data.gid, p->data.mode);
-                    p = p->next;
+                /* if verbose print parsed manipulation config */
+                if (has_verbose) {
+                    node p;
+                    p = fake_stat_list;
+                    while(p != NULL) {
+                        printf("manipulation: path=%s uid=%d gid=%d mode=%o redirect=%s\n",
+                            p->data.path, p->data.uid, p->data.gid, p->data.mode, p->data.redirect);
+                        p = p->next;
+                    }
                 }
                 break;
             case ':':
@@ -248,16 +320,74 @@ main(int argc, char **argv)
             FATAL("%s", strerror(errno));
 
         /* Gather system call arguments */
-        struct user_regs_struct regs;
-        if (ptrace(PTRACE_GETREGS, pid, 0, &regs) == -1)
+        long syscall = ptrace(PTRACE_PEEKUSER, pid, sizeof(long)*ORIG_RAX, 0);
+        if (syscall == -1)
             FATAL("%s", strerror(errno));
-        long syscall = regs.orig_rax;
 
-        /* Print a representation of the system call */
-        /*fprintf(stderr, "%ld(%ld, %ld, %ld, %ld, %ld, %ld)",
-                syscall,
-                (long)regs.rdi, (long)regs.rsi, (long)regs.rdx,
-                (long)regs.r10, (long)regs.r8,  (long)regs.r9); */
+        fake_stat_match_found = 0;
+        switch (syscall) {
+            case SYS_open:
+                if (has_fake_stat) {
+                    char path[PATH_MAX];
+                    read_path(pid, path, RDI);
+                    fprintf(stderr, "syscall open: search path=%s\n", path);
+
+                    node p;
+                    p = fake_stat_list;
+                    while(p != NULL) {
+                        if (strcmp(path, p->data.path) == 0) {
+                            /* found path match -> enable file open fake */
+                            redirect_path(pid, p->data.redirect, RDI);
+                            fprintf(stderr, "syscall open: redirect=%s\n", p->data.redirect);
+                            break;
+                        }
+                        p = p->next;
+                    }
+                }
+                break;
+            case SYS_openat:
+                if (has_fake_stat) {
+                    char path[PATH_MAX];
+                    read_path(pid, path, RSI);
+                    fprintf(stderr, "syscall openat: search path=%s\n", path);
+
+                    node p;
+                    p = fake_stat_list;
+                    while(p != NULL) {
+                        if (strcmp(path, p->data.path) == 0) {
+                            /* found path match -> enable file openat fake */
+                            redirect_path(pid, p->data.redirect, RSI);
+                            fprintf(stderr, "syscall openat: redirect=%s\n", p->data.redirect);
+                            break;
+                        }
+                        p = p->next;
+                    }
+                }
+                break;
+            case SYS_stat: case SYS_lstat:
+                /* syscall stat / lstat */
+                if (has_fake_stat) {
+                    char path[PATH_MAX];
+                    read_path(pid, path, RDI);
+                    fprintf(stderr, "syscall lstat/stat: search path=%s\n", path);
+
+                    node p;
+                    p = fake_stat_list;
+                    while(p != NULL) {
+                        if (strcmp(path, p->data.path) == 0) {
+                            /* found path match -> enable file stat fake */
+                            fprintf(stderr, "syscall lstat/stat: found path=%s\n", p->data.path);
+                            fake_stat_match_found = 1;
+                            fake_stat_match = p;
+                            break;
+                        }
+                        p = p->next;
+                    }
+                }
+                break;
+            default:
+                break;
+        }
 
         /* Run system call and stop on exit */
         if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == -1)
@@ -265,15 +395,7 @@ main(int argc, char **argv)
         if (waitpid(pid, 0, 0) == -1)
             FATAL("%s", strerror(errno));
 
-        /* Get system call result */
-        if (ptrace(PTRACE_GETREGS, pid, 0, &regs) == -1) {
-            /* fputs(" = ?\n", stderr); */
-            if (errno == ESRCH)
-                exit(regs.rdi); // system call was _exit(2) or similar
-            FATAL("%s", strerror(errno));
-        }
-
-        int is_syscall_intercept = 0;
+        int fake_syscall_result = 0;
         struct stat user_stat;
         long dummy = 0;
         int i;
@@ -284,56 +406,48 @@ main(int argc, char **argv)
             case SYS_getuid: case SYS_geteuid:
                 /* syscall getuid / geteuid */
                 if (has_fake_uid) {
-                    regs.rax = fake_uid;  /* fake user id = root */
-                    is_syscall_intercept = 1;
+                    /* fake user id */
+                    if (ptrace(PTRACE_POKEUSER, pid, sizeof(long)*RAX, fake_uid) == -1)
+                        FATAL("%s", strerror(errno));
                 }
                 break;
             case SYS_getgid: case SYS_getegid:
                 /* syscall getgid / getegid */
                 if (has_fake_gid) {
-                    regs.rax = fake_gid;  /* fake group id = root */
-                    is_syscall_intercept = 1;
+                    /* fake group id */
+                    if (ptrace(PTRACE_POKEUSER, pid, sizeof(long)*RAX, fake_gid) == -1)
+                        FATAL("%s", strerror(errno));
                 }
                 break;
             case SYS_stat: case SYS_lstat:
                 /* syscall stat / lstat */
-                if (has_fake_stat) {
+                if (has_fake_stat && fake_stat_match_found) {
+                    /* get address for child structure from SI register */
+                    long *child_addr = (long *)ptrace(PTRACE_PEEKUSER, pid, sizeof(long)*RSI, 0);
                     /* copy tracee stat struct to local */
-                    src = (long *)regs.rsi;
+                    src = child_addr;
                     dst = (long *)&user_stat;
                     for (i = 0; i < sizeof(user_stat); i+=4, src++, dst++)
                         *dst = ptrace(PTRACE_PEEKDATA, pid, src, 0);
 
                     /* fake_stat local stat struct */
-                    /* fake user id = root */
-                    user_stat.st_uid = 0;
-                    /* fake group id = root */
-                    user_stat.st_gid = 0;
-                    /* fake file mode = disable read+write+execute */
+                    /* fake user id */
+                    user_stat.st_uid = fake_stat_match->data.uid;
+                    /* fake group id */
+                    user_stat.st_gid = fake_stat_match->data.gid;
+                    /* fake file mode */
                     user_stat.st_mode &= ~(S_IRWXU | S_IRWXG | S_IRWXO);
+                    user_stat.st_mode |= fake_stat_match->data.mode;
 
                     /* copy local stat struct to tracee */
                     src = (long *)&user_stat;
-                    dst = (long *)regs.rsi;
+                    dst = child_addr;
                     for (i = 0; i < sizeof(user_stat); i+=4, src++, dst++)
                         ptrace(PTRACE_POKEDATA, pid, dst, *src);
-
-                    is_syscall_intercept = 1;
                 }
                 break;
             default:
                 break;
         }
-
-        /* Get system call result */
-        if (is_syscall_intercept && (ptrace(PTRACE_SETREGS, pid, 0, &regs) == -1)) {
-            /* fputs(" = ?\n", stderr); */
-            if (errno == ESRCH)
-                exit(regs.rdi); // system call was _exit(2) or similar
-            FATAL("%s", strerror(errno));
-        }
-
-        /* Print system call result */
-        /* fprintf(stderr, " = %ld\n", (long)regs.rax); */
     }
 }
