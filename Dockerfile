@@ -10,7 +10,9 @@ RUN echo deb http://de.archive.ubuntu.com/ubuntu/ bionic main universe > /etc/ap
 # Install needed ubuntu packages
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get -yq install \
-        vim mc build-essential strace dropbear
+        vim mc build-essential git-core autoconf automake \
+        libcap-dev linux-headers-generic libunwind8-dev liblzma-dev \
+        strace dropbear
 
 RUN useradd -ms /bin/bash fake_syscalls
 USER fake_syscalls
