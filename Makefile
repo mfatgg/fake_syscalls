@@ -7,7 +7,7 @@ LDIR=.
 
 LIBS=#-lm
 
-_DEPS = fake_syscalls.h minimal_strace.h
+_DEPS = fake_syscalls.h
 DEPS = $(patsubst %,$(IDIR)/%,$(_DEPS))
 
 _OBJ = fake_syscalls.o

@@ -120,25 +120,30 @@ main(int argc, char **argv)
 			continue;
 		}
 
-		if (WIFSTOPPED(status) && WSTOPSIG(status)) {
-            if (WSTOPSIG(status) & 0x80) {
+		if (WIFSTOPPED(status) && sig) {
+            if (sig == (0x80 | SIGTRAP)) {
                 /* Syscall-stop */
                 DEBUG("STOP: syscall\n");
 			    handle_syscall(pid);
-            } else {
+            }
+            else if ((sig == SIGTRAP) && event) {
+                /* PTRACE_event stop */
+                DEBUG("STOP: ptrace-event:  event=%d\n", event);
+            }
+            else {
                 /* Signal-delivery-stop */
-                signal_to_deliver = WSTOPSIG(status);
-                DEBUG("STOP: signal-delivery:  sig=%d\n", signal_to_deliver);
+                signal_to_deliver = sig;
+                DEBUG("STOP: signal-delivery:  signal=%d\n", signal_to_deliver);
                 switch(signal_to_deliver) {
-                    case SIGINT:
-                        finished = 1;
+                    case SIGCHLD: case SIGSTOP: case SIGTRAP:
+                        signal_to_deliver = 0L;
                         break;
                 }
             }
         }
 
         /* Restart tracing, it wasn't the state we wanted. */
-        if (ptrace(PTRACE_SYSCALL, pid, 0L, 0L) < 0) {
+        if (ptrace(PTRACE_SYSCALL, pid, 0L, signal_to_deliver) < 0) {
             /*if (errno == ESRCH) {
                 continue;
             }*/

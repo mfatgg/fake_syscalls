@@ -21,6 +21,9 @@
 #include <sys/reg.h>
 #include <linux/limits.h>
 
+
+int verbose = 0;
+
 #define FATAL(...) \
     do { \
         if (errno == 0) { \
@@ -35,7 +38,14 @@
 
 #define DEBUG(...) \
     do { \
-        fprintf(stderr, "fake_syscalls: DEBUG: " __VA_ARGS__); \
+        if (verbose) { \
+            fprintf(stderr, "fake_syscalls: DEBUG: " __VA_ARGS__); \
+         } \
+    } while (0)
+
+#define INFO(...) \
+    do { \
+        fprintf(stderr, "fake_syscalls: INFO: " __VA_ARGS__); \
     } while (0)
 
 typedef struct {
@@ -185,12 +195,12 @@ node parse_file_manipulation(const char *filename, node head)
     return head;
 }
 
-static void read_path(pid_t child, char *path, int register_nr_for_path)
+static void read_path(pid_t child, char *path, long register_for_path)
 {
     char *child_addr;
     int i;
 
-    child_addr = (char *) ptrace(PTRACE_PEEKUSER, child, sizeof(long)*register_nr_for_path, 0);
+    child_addr = (char *) register_for_path;
 
     do {
         long val;
@@ -211,11 +221,11 @@ static void read_path(pid_t child, char *path, int register_nr_for_path)
 
 }
 
-static void redirect_path(pid_t child, const char *path, int register_nr_for_path)
+long redirect_path(pid_t child, const char *path, long stack_register)
 {
     char *stack_addr, *path_addr;
 
-    stack_addr = (char *) ptrace(PTRACE_PEEKUSER, child, sizeof(long)*RSP, 0);
+    stack_addr = (char *) stack_register;
     /* Move further of red zone and make sure we have space for the file name */
     stack_addr -= 128 + PATH_MAX;
     path_addr = stack_addr;
@@ -235,12 +245,11 @@ static void redirect_path(pid_t child, const char *path, int register_nr_for_pat
     } while (*path);
 
     /* Change argument to open */
-    ptrace(PTRACE_POKEUSER, child, sizeof(long)*register_nr_for_path, path_addr);
+    return (long) path_addr;
 }
 
 
 typedef struct {
-    int has_verbose;
     int has_uid;
     int has_gid;
     int has_stat;
@@ -253,27 +262,19 @@ typedef struct {
 
 } FakeOptions;
 
-int handle_syscall(pid_t pid, int entering, FakeOptions *fake_options)
+static void
+handle_syscall(pid_t pid, long syscall, int entering, struct user_regs_struct *regs, FakeOptions *fake_options)
 {
-    /* Gather system call arguments */
-    long syscall = ptrace(PTRACE_PEEKUSER, pid, sizeof(long)*ORIG_RAX, 0);
-    if (syscall == -1)
-        FATAL("handle_syscall: pid=%d  %s", pid, strerror(errno));
-
     DEBUG("handle_syscall: pid=%d  entering=%d  syscall=%ld\n", pid, entering, syscall);
 
     if (entering) {
 
         fake_options->stat_match_found = 0;
         switch (syscall) {
-            case SYS_exit_group:
-                fprintf(stderr, "syscall exit_group: status=%ld\n",
-                    ptrace(PTRACE_PEEKUSER, pid, sizeof(long)*RDI));
-                break;
             case SYS_open:
                 if (fake_options->has_stat) {
                     char path[PATH_MAX];
-                    read_path(pid, path, RDI);
+                    read_path(pid, path, regs->rdi);
                     fprintf(stderr, "syscall open: search path=%s\n", path);
 
                     node p;
@@ -281,7 +282,7 @@ int handle_syscall(pid_t pid, int entering, FakeOptions *fake_options)
                     while(p != NULL) {
                         if (strcmp(path, p->data.path) == 0) {
                             /* found path match -> enable file open fake */
-                            redirect_path(pid, p->data.redirect, RDI);
+                            regs->rdi = redirect_path(pid, p->data.redirect, regs->rsp);
                             fprintf(stderr, "syscall open: redirect=%s\n", p->data.redirect);
                             break;
                         }
@@ -292,7 +293,7 @@ int handle_syscall(pid_t pid, int entering, FakeOptions *fake_options)
             case SYS_openat:
                 if (fake_options->has_stat) {
                     char path[PATH_MAX];
-                    read_path(pid, path, RSI);
+                    read_path(pid, path, regs->rsi);
                     fprintf(stderr, "syscall openat: search path=%s\n", path);
 
                     node p;
@@ -300,7 +301,7 @@ int handle_syscall(pid_t pid, int entering, FakeOptions *fake_options)
                     while(p != NULL) {
                         if (strcmp(path, p->data.path) == 0) {
                             /* found path match -> enable file openat fake */
-                            redirect_path(pid, p->data.redirect, RSI);
+                            regs->rsi = redirect_path(pid, p->data.redirect, regs->rsp);
                             fprintf(stderr, "syscall openat: redirect=%s\n", p->data.redirect);
                             break;
                         }
@@ -312,7 +313,7 @@ int handle_syscall(pid_t pid, int entering, FakeOptions *fake_options)
                 /* syscall stat / lstat */
                 if (fake_options->has_stat) {
                     char path[PATH_MAX];
-                    read_path(pid, path, RDI);
+                    read_path(pid, path, regs->rdi);
                     fprintf(stderr, "syscall lstat/stat: search path=%s\n", path);
 
                     node p;
@@ -320,6 +321,7 @@ int handle_syscall(pid_t pid, int entering, FakeOptions *fake_options)
                     while(p != NULL) {
                         if (strcmp(path, p->data.path) == 0) {
                             /* found path match -> enable file stat fake */
+                            regs->rdi = redirect_path(pid, p->data.redirect, regs->rsp);
                             fprintf(stderr, "syscall lstat/stat: found path=%s\n", p->data.path);
                             fake_options->stat_match_found = 1;
                             fake_options->stat_match = p;
@@ -348,45 +350,42 @@ int handle_syscall(pid_t pid, int entering, FakeOptions *fake_options)
                 if (fake_options->has_uid) {
                     /* fake user id */
                     fprintf(stderr, "syscall getuid/geteuid: uid=%d\n", fake_options->uid);
-                    if (ptrace(PTRACE_POKEUSER, pid, sizeof(long)*RAX, fake_options->uid) == -1)
-                        FATAL("syscall getuid/geteuid: PTRACE_POKEUSER:  %s", strerror(errno));
+                    regs->rax = fake_options->uid;
                 }
                 break;
             case SYS_setuid: case SYS_setresuid:
                 /* syscall setuid */
                 if (fake_options->has_uid) {
                     /* fake user id change success */
-                    fprintf(stderr, "syscall setuid/setresuid: pid=%d  set_uid=%ld\n",
-                        pid, ptrace(PTRACE_PEEKUSER, pid, sizeof(long)*RDI));
+                    fprintf(stderr, "syscall setuid/setresuid: pid=%d  set_uid=%lld\n",
+                        pid, regs->rdi);
                     /* fake syscall is always successful */
-                    if (ptrace(PTRACE_POKEUSER, pid, sizeof(long)*RAX, 0) == -1)
-                        FATAL("syscall getuid/geteuid: PTRACE_POKEUSER:  %s", strerror(errno));
+                    regs->rax = 0;
                 }
                 break;
             case SYS_getgid: case SYS_getegid:
                 /* syscall getgid / getegid */
                 if (fake_options->has_gid) {
                     /* fake group id */
-                    fprintf(stderr, "syscall getgid/getegid: uid=%d\n", fake_options->gid);
-                    if (ptrace(PTRACE_POKEUSER, pid, sizeof(long)*RAX, fake_options->gid) == -1)
-                        FATAL("syscall getgid/getegid: PTRACE_POKEUSER:  %s", strerror(errno));
+                    fprintf(stderr, "syscall getgid/getegid: gid=%d\n", fake_options->gid);
+                    regs->rax = fake_options->gid;
                 }
                 break;
             case SYS_setgid: case SYS_setresgid:
                 /* syscall setuid */
                 if (fake_options->has_gid) {
                     /* fake user id change success */
-                    fprintf(stderr, "syscall setgid/setresgid: pid=%d  gid=%ld\n",
-                        pid, ptrace(PTRACE_PEEKUSER, pid, sizeof(long)*RDI));
-                    if (ptrace(PTRACE_POKEUSER, pid, sizeof(long)*RAX, 0) == -1)
-                        FATAL("syscall setgid/setresgid: PTRACE_POKEUSER:  %s", strerror(errno));
+                    fprintf(stderr, "syscall setgid/setresgid: pid=%d  set_gid=%lld\n",
+                        pid, regs->rdi);
+                    /* fake syscall is always successful */
+                    regs->rax = 0;
                 }
                 break;
             case SYS_stat: case SYS_lstat:
                 /* syscall stat / lstat */
                 if (fake_options->has_stat && fake_options->stat_match_found) {
                     /* get address for child structure from SI register */
-                    long *child_addr = (long *)ptrace(PTRACE_PEEKUSER, pid, sizeof(long)*RSI, 0);
+                    long *child_addr = (long *) regs->rsi;
                     /* copy tracee stat struct to local */
                     src = child_addr;
                     dst = (long *)&user_stat;
@@ -415,6 +414,14 @@ int handle_syscall(pid_t pid, int entering, FakeOptions *fake_options)
     }
 }
 
+static void
+set_sighandler(int signo, void (*sighandler)(int), struct sigaction *oldact)
+{
+	const struct sigaction sa = { .sa_handler = sighandler };
+	sigaction(signo, &sa, oldact);
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -433,7 +440,7 @@ main(int argc, char **argv)
         switch(opt) {
             case 'v':
                 printf("option: %c\n", opt);
-                fake_options.has_verbose = 1;
+                verbose = 1;
                 break;
             case 'u':
                 fake_options.uid = strtol(optarg, NULL, 10);
@@ -451,7 +458,7 @@ main(int argc, char **argv)
                 printf("filename for file manipulation: %s\n", fake_options.stat_paramfile);
                 fake_options.stat_list = parse_file_manipulation(fake_options.stat_paramfile, fake_options.stat_list);
                 /* if verbose print parsed manipulation config */
-                if (fake_options.has_verbose) {
+                if (verbose) {
                     node p;
                     p = fake_options.stat_list;
                     while(p != NULL) {
@@ -501,158 +508,122 @@ main(int argc, char **argv)
     ptrace(PTRACE_SETOPTIONS, main_pid, 0,
         PTRACE_O_TRACESYSGOOD |
         PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK |
-        PTRACE_O_TRACEEXEC | PTRACE_O_TRACEEXIT);
+        //PTRACE_O_TRACEEXEC | PTRACE_O_TRACEEXIT);
+        PTRACE_O_EXITKILL);
     ptrace(PTRACE_GETREGS, main_pid, NULL, &regs);
     assert(regs.orig_rax == SYS_execve);
     ptrace(PTRACE_SYSCALL, main_pid, NULL, NULL);
-    DEBUG("main_pid=%d", main_pid);
+    DEBUG("main_pid=%d\n", main_pid);
 
-    pid_t orphans[128] = { 0 };
     pid_t inside_syscall[128] = { 0 };
-    int event, sig;
+    unsigned int event, sig;
     pid_t pid;
     int finished = 0;
+    unsigned int restart_sig;
+    siginfo_t siginfo;
+    pid_t previous_pid = -1;
+    long previous_syscall = -1;
     while (!finished) {
 
         if ((pid = waitpid(-1, &status, __WALL)) == -1)
             FATAL("waitpid: %s", strerror(errno));
 
-        event = status >> 16;
+        event = (unsigned int) status >> 16;
         sig = WSTOPSIG(status);
-        if (sig & 0x7f)
-            DEBUG("SIGNAL: sig=%d\n", sig & 0x7f);
+        restart_sig = 0;
 
-        if (WIFSTOPPED(status) && sig == (SIGTRAP | 0x80))
-        {
-            unsigned i;
-            sig = 0;
-            for (i = 0; i < 128 && inside_syscall[i] && inside_syscall[i] != pid; i++)
-            assert(i < 128 - 2);
-            if (inside_syscall[i] == pid) {
-                // Exit syscall
-                handle_syscall(pid, 0, &fake_options);
-                inside_syscall[i] = 0;
-            } else {
-                // Enter syscall
-                handle_syscall(pid, 1, &fake_options);
-                inside_syscall[i] = pid;
-                inside_syscall[i + 1] = 0;
-                if (ptrace(PTRACE_PEEKUSER, pid, sizeof(long)*ORIG_RAX) == 231)
-                    sig = 17;
-            }
-            if (ptrace(PTRACE_SYSCALL, pid, NULL, sig) == -1)
-                FATAL("syscall: PTRACE_SYSCALL:  %s", strerror(errno));
+        if (WIFSIGNALED(status)) {
+            INFO("SIGNALED: pid=%d  signal=%d\n", pid, sig);
+            continue;
         }
-        else if (WIFEXITED(status))
-        {
-            DEBUG("%d exited normally\n", pid);
-            if (pid == main_pid)
-                DEBUG("Main process exit (pid=%d) -> all finished!\n", pid);
-                finished = 1;
 
-            unsigned i;
-            for (i = 0; i < 128 && inside_syscall[i]; i++)
-                if (inside_syscall[i] != pid) {
-                    // Handle waiting (Exit) syscalls
-                    handle_syscall(inside_syscall[i], 0, &fake_options);
+        if (WIFEXITED(status)) {
+            INFO("EXITED: pid=%d  signal=%d\n", pid, sig);
+            continue;
+        }
+
+		switch(event) {
+            case 0:
+                if (sig == SIGSTOP) {
+                    INFO("SIGSTOP: pid=%d  signal=%d\n", pid, sig);
+
+                } else if (sig == (0x80 | SIGTRAP)) {
+                    /* Syscall-stop */
+                    DEBUG("STOP: syscall:  pid=%d\n", pid);
+
+                    if (ptrace(PTRACE_GETREGS, pid, 0, &regs) == -1)
+                        FATAL("handle_syscall: PTRACE_GETREGS:  pid=%d  %s", pid, strerror(errno));
+                    long syscall = regs.orig_rax;
+
+                    int entering = (syscall != previous_syscall) || (previous_pid != pid);
+                    handle_syscall(pid, syscall, entering, &regs, &fake_options);
+
+                    if (ptrace(PTRACE_SETREGS, pid, 0, &regs) == -1)
+                        FATAL("handle_syscall: PTRACE_SETREGS:  pid=%d  %s", pid, strerror(errno));
+
+                    previous_pid = pid;
+                    previous_syscall = syscall;
+
+                    /* unsigned i;
+                    sig = 0;
+                    for (i = 0; i < 128 && inside_syscall[i] && inside_syscall[i] != pid; i++)
+                    assert(i < 128 - 2);
+                    if (inside_syscall[i] == pid) {
+                        // Exit syscall
+                        handle_syscall(pid, 0, &fake_options);
+                        inside_syscall[i] = 0;
+                    } else {
+                        // Enter syscall
+                        handle_syscall(pid, 1, &fake_options);
+                        inside_syscall[i] = pid;
+                        inside_syscall[i + 1] = 0;
+                    } */
+
                 } else {
-                    DEBUG("Removing waiting syscall of exited process:  pid=%d\n", pid);
+                    int stopped = ptrace(PTRACE_GETSIGINFO, pid, 0, &siginfo);
+                    if (stopped) {
+                        INFO("STOP: group:  pid=%d  signal=%d\n", pid, sig);
+                    } else {
+                        INFO("STOP: signal-delivery:  pid=%d  signal=%d\n", pid, sig);
+                    }
+                    if (sig != SIGTRAP)
+                        restart_sig = sig;
                 }
-                inside_syscall[i] = 0;
-        }
-        else if (WIFSTOPPED(status) && sig == SIGSTOP)
-        {
-            unsigned i;
-            DEBUG("%d SIGSTOP\n", pid);
+                break;
 
-            /* Sometimes we get the sigstop before the FORK event of newly
-             * created children. */
-            for (i = 0; i < 128 && orphans[i]; i++);
-            assert(i < 128 - 2);
-            orphans[i] = pid;
-            orphans[i + 1] = 0;
+            case PTRACE_EVENT_STOP:
+                switch (sig) {
+                    case SIGSTOP:
+                    case SIGTSTP:
+                    case SIGTTIN:
+                    case SIGTTOU:
+                        INFO("STOP: group(event_stop):  pid=%d  signal=%d\n", pid, sig);
+                        break;
+                    default:
+                        break;
+                }
+                break;
 
-            //ptrace(PTRACE_SYSCALL, pid, NULL, NULL);
-            /* TODO: cont proc if not the inital SIGSTOP */
-        }
-        else if (sig == SIGTRAP && event == PTRACE_EVENT_EXEC)
-        {
-            pid_t old_pid;
-            if (ptrace(PTRACE_GETEVENTMSG, pid, 0, &old_pid) == -1)
-                FATAL("event exec: PTRACE_GETEVENTMSG:  %s", strerror(errno));
-            DEBUG("event exec: pid=%d  old_pid=%d\n", pid, old_pid);
-            if (ptrace(PTRACE_SYSCALL, pid, NULL, NULL) == -1)
-                FATAL("event exec: PTRACE_SYSCALL:  %s", strerror(errno));
-        }
-        else if (sig == SIGTRAP && event == PTRACE_EVENT_EXIT)
-        {
-            DEBUG("event exit: pid=%d\n", pid);
-            if (ptrace(PTRACE_SYSCALL, pid, NULL, NULL) == -1)
-                FATAL("event exit: PTRACE_SYSCALL:  %s", strerror(errno));
-        }
-        else if (sig == SIGTRAP &&
-                (event == PTRACE_EVENT_FORK ||
-                 event == PTRACE_EVENT_VFORK ||
-                 event == PTRACE_EVENT_CLONE))
-        {
-            struct user_regs_struct regs;
-            unsigned i;
-            int orphan_index = -1;
-            pid_t new_pid, vtid;
-            if (ptrace(PTRACE_GETEVENTMSG, pid, 0, &new_pid) == -1)
-                FATAL("event *fork: PTRACE_GETEVENTMSG:  %s", strerror(errno));
-            if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == -1)
-                FATAL("event *fork: PTRACE_GETREGS:  %s", strerror(errno));
+            case PTRACE_EVENT_EXEC:
+                INFO("STOP: event_exec:  pid=%d  signal=%d\n", pid, sig);
+                break;
 
-            /* If this is not an orphan we will wait for a SIGSTOP explicitly
-             * here so we know the process has started. If it is an orphan, we
-             * recceived this SIGSTOP earlier, before the EVENT_FORK. */
-            for (i = 0; i < 128 && orphans[i]; i++)
-                if (orphans[i] == new_pid)
-                    orphan_index = i;
+            case PTRACE_EVENT_EXIT:
+                INFO("STOP: event_exit:  pid=%d  signal=%d\n", pid, sig);
+                break;
 
-            if (orphan_index != -1)
-            {
-                for (i = 0; i < 128 && orphans[i]; i++);
-                orphans[orphan_index] = orphans[i - 1];
-                orphans[i - 1] = 0;
-            }
-            else
-            {
-                if ((waitpid(new_pid, &status, __WALL)) == -1)
-                    FATAL("event *fork: waitpid:  %s", strerror(errno));
-                assert(WIFSTOPPED(status));
-            }
+            default:
+                INFO("STOP: unknown:  pid=%d  signal=%d\n", pid, sig);
+                break;
 
-            DEBUG("%d forked into %d\n", pid, new_pid);
-            /*ptrace(PTRACE_SETOPTIONS, new_pid, NULL,
-                    PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEFORK |
-                    PTRACE_O_TRACECLONE | PTRACE_O_TRACEVFORK |
-                    PTRACE_O_TRACEEXEC);*/
-            if (ptrace(PTRACE_SYSCALL, new_pid, NULL, NULL) == -1)
-                FATAL("event *fork: PTRACE_SYSCALL new_pid:  %s", strerror(errno));
-            if (ptrace(PTRACE_SYSCALL, pid, NULL, NULL) == -1)
-                FATAL("event *fork: PTRACE_SYSCALL pid:  %s", strerror(errno));
         }
-        else if (WIFSTOPPED(status))
-        {
-            DEBUG("%d signal %d\n", pid, sig);
-            if (ptrace(PTRACE_SYSCALL, pid, NULL, sig) == -1)
-                FATAL("signal injection: PTRACE_SYSCALL sig=%d:  %s", sig, strerror(errno));
-        }
-        else if (WIFSIGNALED(status))
-        {
-            DEBUG("%d got terminated by signal %d\n", pid,
-                WTERMSIG(status));
-        }
-        else
-        {
-            DEBUG("%d stopped due to %d\n", pid, status);
-            DEBUG("%d ifstopped: %d\n", pid, WIFSTOPPED(status));
-            DEBUG("%d ifsignalled: %d\n", pid, WIFSIGNALED(status));
-            DEBUG("%d term sig: %d\n", pid, WTERMSIG(status));
-            DEBUG("%d stopping sig: %d\n", pid, sig);
-            break;
+
+        /* Restart tracing, it wasn't the state we wanted. */
+        if (ptrace(PTRACE_SYSCALL, pid, 0L, restart_sig) < 0) {
+            /*if (errno == ESRCH) {
+                continue;
+            }*/
+            FATAL("syscall: PTRACE_SYSCALL:  %s", strerror(errno));
         }
 
     }
