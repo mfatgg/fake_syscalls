@@ -586,6 +586,7 @@ main(int argc, char **argv)
                     } else {
                         INFO("STOP: signal-delivery:  pid=%d  signal=%d\n", pid, sig);
                     }
+                    /* FIXME: ignore sporadic uncategorized SIGTRAP signals for now */
                     if (sig != SIGTRAP)
                         restart_sig = sig;
                 }
