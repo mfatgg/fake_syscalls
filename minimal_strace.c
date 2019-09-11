@@ -95,17 +95,16 @@ main(int argc, char **argv)
         PTRACE_O_TRACESYSGOOD |
         PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK |
         PTRACE_O_EXITKILL);
-    ptrace(PTRACE_GETREGS, main_pid, NULL, &regs);
+    ptrace(PTRACE_GETREGS, main_pid, 0L, &regs);
     assert(regs.orig_rax == SYS_execve);
-    ptrace(PTRACE_SYSCALL, main_pid, NULL, NULL);
+    ptrace(PTRACE_SYSCALL, main_pid, 0L, 0L);
     DEBUG("main_pid=%d", main_pid);
 
-    pid_t orphans[128] = { 0 };
-    pid_t inside_syscall[128] = { 0 };
     int event, sig;
     pid_t pid;
     int finished = 0;
     siginfo_t sig_data;
+    int signal_to_deliver;
     while (!finished) {
 
         if ((pid = waitpid(-1, &status, __WALL)) == -1)
@@ -113,66 +112,37 @@ main(int argc, char **argv)
 
         event = status >> 16;
         sig = WSTOPSIG(status);
+        signal_to_deliver = 0L;
 
-        if (WIFSTOPPED(status) && sig == (SIGTRAP | 0x80))
-        {
-            unsigned i;
-            handle_syscall(pid);
-            if (ptrace(PTRACE_SYSCALL, pid, NULL, NULL) == -1)
-                FATAL("syscall: PTRACE_SYSCALL:  %s", strerror(errno));
-        }
-        else if (WIFEXITED(status))
-        {
-            DEBUG("%d exited normally\n", pid);
-            if (pid == main_pid)
-                DEBUG("Main process exit (pid=%d) -> all finished!\n", pid);
-                finished = 1;
-        }
-        else if (WIFSTOPPED(status) && sig == SIGSTOP)
-        {
-            unsigned i;
-            DEBUG("%d SIGSTOP\n", pid);
-        }
-        else if (sig == SIGTRAP &&
-                (event == PTRACE_EVENT_FORK ||
-                 event == PTRACE_EVENT_VFORK ||
-                 event == PTRACE_EVENT_CLONE))
-        {
-            struct user_regs_struct regs;
-            pid_t new_pid;
-            if (ptrace(PTRACE_GETEVENTMSG, pid, 0, &new_pid) == -1)
-                FATAL("event *fork: PTRACE_GETEVENTMSG:  %s", strerror(errno));
+        DEBUG("waitpid:  pid=%d  event=%d  sig=%d\n", pid, event, sig & 0x7f);
 
-            /*if ((waitpid(new_pid, &status, __WALL)) == -1)
-                FATAL("event *fork: waitpid:  %s", strerror(errno));
-            assert(WIFSTOPPED(status)); */
+        if (WIFEXITED(status)) {
+			continue;
+		}
 
-            DEBUG("%d forked into %d\n", pid, new_pid);
+		if (WIFSTOPPED(status) && WSTOPSIG(status)) {
+            if (WSTOPSIG(status) & 0x80) {
+                /* Syscall-stop */
+                DEBUG("STOP: syscall\n");
+			    handle_syscall(pid);
+            } else {
+                /* Signal-delivery-stop */
+                signal_to_deliver = WSTOPSIG(status);
+                DEBUG("STOP: signal-delivery:  sig=%d\n", signal_to_deliver);
+                switch(signal_to_deliver) {
+                    case SIGINT:
+                        finished = 1;
+                        break;
+                }
+            }
+        }
 
-            /* if (ptrace(PTRACE_SYSCALL, new_pid, NULL, NULL) == -1)
-                FATAL("event *fork: PTRACE_SYSCALL new_pid:  %s", strerror(errno));
-            if (ptrace(PTRACE_SYSCALL, pid, NULL, NULL) == -1)
-                FATAL("event *fork: PTRACE_SYSCALL pid:  %s", strerror(errno)); */
-        }
-        else if (WIFSTOPPED(status))
-        {
-            DEBUG("%d signal %d\n", pid, sig);
-            /* if (ptrace(PTRACE_SYSCALL, pid, NULL, sig) == -1)
-                FATAL("signal injection: PTRACE_SYSCALL sig=%d:  %s", sig, strerror(errno)); */
-        }
-        else if (WIFSIGNALED(status))
-        {
-            DEBUG("%d got terminated by signal %d\n", pid,
-                WTERMSIG(status));
-        }
-        else
-        {
-            DEBUG("%d stopped due to %d\n", pid, status);
-            DEBUG("%d ifstopped: %d\n", pid, WIFSTOPPED(status));
-            DEBUG("%d ifsignalled: %d\n", pid, WIFSIGNALED(status));
-            DEBUG("%d term sig: %d\n", pid, WTERMSIG(status));
-            DEBUG("%d stopping sig: %d\n", pid, sig);
-            break;
+        /* Restart tracing, it wasn't the state we wanted. */
+        if (ptrace(PTRACE_SYSCALL, pid, 0L, 0L) < 0) {
+            /*if (errno == ESRCH) {
+                continue;
+            }*/
+            FATAL("syscall: PTRACE_SYSCALL:  %s", strerror(errno));
         }
 
     }
