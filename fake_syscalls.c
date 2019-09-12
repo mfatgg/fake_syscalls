@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <stdbool.h>
 
 /* POSIX */
 #include <signal.h>
@@ -124,8 +125,8 @@ node parse_file_manipulation(const char *filename, node head)
     char str[LINE_MAX];
     char param[PATH_MAX];
     int i, field_nr, idx;
-    int field_start_found, field_end_found, field_char_found;
-    int quote_active, next_line, success;
+    bool field_start_found, field_end_found, field_char_found;
+    bool quote_active, next_line, success;
     FakeStat fake_stat;
 
     fp = fopen(filename, "r");
@@ -135,18 +136,18 @@ node parse_file_manipulation(const char *filename, node head)
     }
     while (fgets(str, LINE_MAX, fp) != NULL) {
         field_nr = 0;
-        field_start_found = 0;
-        field_end_found = 0;
-        field_char_found = 0;
-        next_line = 0;
-        quote_active = 0;
+        field_start_found = false;
+        field_end_found = false;
+        field_char_found = false;
+        next_line = false;
+        quote_active = false;
         idx = 0;
-        success = 0;
+        success = false;
         fake_stat = empty_fake_stat;
         for (i = 0; i < sizeof(str); i++) {
             switch(str[i]) {
                 case 0: case '#': case '\n': case '\r':
-                    field_end_found = 1;
+                    field_end_found = true;
                     next_line = 1;
                     break;
                 case '"':
@@ -154,19 +155,19 @@ node parse_file_manipulation(const char *filename, node head)
                     break;
                 case ' ': case '\t':
                     if (!quote_active)
-                        field_end_found = 1;
+                        field_end_found = true;
                     else
-                        field_char_found = 1;
+                        field_char_found = true;
                     break;
                 default:
-                    field_char_found = 1;
+                    field_char_found = true;
                     break;
             }
             if (field_char_found) {
-                field_start_found = 1;
-                field_end_found = 0;
+                field_start_found = true;
+                field_end_found = false;
                 param[idx++] = str[i];
-                field_char_found = 0;
+                field_char_found = false;
             }
             if (field_start_found && field_end_found) {
                 /* printf("end of line: field=%d  idx=%d\n", field, idx); */
@@ -174,7 +175,7 @@ node parse_file_manipulation(const char *filename, node head)
                 switch (field_nr) {
                     case FIELD_FILEPATH:
                         strncpy(fake_stat.path, param, PATH_MAX);
-                        success = 1;
+                        success = true;
                         break;
                     case FIELD_FILEMODE:
                         fake_stat.mode = strtol(param, NULL, 8);
@@ -193,8 +194,8 @@ node parse_file_manipulation(const char *filename, node head)
                 }
                 field_nr++;
                 idx = 0;
-                field_start_found = 0;
-                field_end_found = 0;
+                field_start_found = false;
+                field_end_found = false;
             }
             if (next_line)
                 break;
@@ -215,11 +216,13 @@ static void read_path(pid_t child, char *path, long register_for_path)
 
     child_addr = (char *) register_for_path;
 
+    errno = 0;
     do {
         long val;
         char *p;
 
-        if ((val = ptrace(PTRACE_PEEKTEXT, child, child_addr, NULL)) < 0)
+        val = ptrace(PTRACE_PEEKTEXT, child, child_addr, NULL);
+        if (errno)
             FATAL("read_path: PTRACE_PEEKTEXT error: %s", strerror(errno));
         child_addr += sizeof (long);
 
@@ -251,7 +254,7 @@ long redirect_path(pid_t child, const char *path, long stack_register)
             if (*path == '\0') break;
         }
 
-        if (ptrace(PTRACE_POKETEXT, child, stack_addr, *(long *) val) < 0)
+        if (ptrace(PTRACE_POKETEXT, child, stack_addr, *(long *) val) == -1)
             FATAL("redirect_path: PTRACE_POKETEXT error: %s", strerror(errno));
         stack_addr += sizeof (long);
     } while (*path);
@@ -262,26 +265,26 @@ long redirect_path(pid_t child, const char *path, long stack_register)
 
 
 typedef struct {
-    int has_uid;
-    int has_gid;
-    int has_stat;
+    bool has_uid;
+    bool has_gid;
+    bool has_stat;
     int uid;
     int gid;
     char stat_paramfile[PATH_MAX];
     node stat_list;
-    int stat_match_found;
+    bool stat_match_found;
     node stat_match;
 
 } FakeOptions;
 
 static void
-handle_syscall(pid_t pid, long syscall, int entering, struct user_regs_struct *regs, FakeOptions *fake_options)
+handle_syscall(pid_t pid, long syscall, bool entering, struct user_regs_struct *regs, FakeOptions *fake_options)
 {
     DEBUG_LOW("handle_syscall: pid=%d  entering=%d  syscall=%ld\n", pid, entering, syscall);
 
     if (entering) {
 
-        fake_options->stat_match_found = 0;
+        fake_options->stat_match_found = false;
         switch (syscall) {
             case SYS_open:
                 if (fake_options->has_stat) {
@@ -334,8 +337,8 @@ handle_syscall(pid_t pid, long syscall, int entering, struct user_regs_struct *r
                         if (strcmp(path, p->data.path) == 0) {
                             /* found path match -> enable file stat fake */
                             regs->rdi = redirect_path(pid, p->data.redirect, regs->rsp);
-                            DEBUG("syscall lstat/stat: found path=%s\n", p->data.path);
-                            fake_options->stat_match_found = 1;
+                            DEBUG("syscall lstat/stat: redirect path=%s\n", p->data.redirect);
+                            fake_options->stat_match_found = true;
                             fake_options->stat_match = p;
                             break;
                         }
@@ -401,11 +404,11 @@ handle_syscall(pid_t pid, long syscall, int entering, struct user_regs_struct *r
                     /* copy tracee stat struct to local */
                     src = child_addr;
                     dst = (long *)&user_stat;
+                    errno = 0;
                     for (i = 0; i < sizeof(user_stat); i+=4, src++, dst++) {
-                        long val = ptrace(PTRACE_PEEKDATA, pid, src, 0);
-                        if (val < 0)
+                        *dst = ptrace(PTRACE_PEEKDATA, pid, src, 0);
+                        if (errno)
                             FATAL("SYSCALL: PTRACE_PEEKDATA:  pid=%d  %s", pid, strerror(errno));
-                        *dst = val;
                     }
 
                     /* fake_stat local stat struct */
@@ -421,7 +424,7 @@ handle_syscall(pid_t pid, long syscall, int entering, struct user_regs_struct *r
                     src = (long *)&user_stat;
                     dst = child_addr;
                     for (i = 0; i < sizeof(user_stat); i+=4, src++, dst++) {
-                        if (ptrace(PTRACE_POKEDATA, pid, dst, *src) < 0)
+                        if (ptrace(PTRACE_POKEDATA, pid, dst, *src) == -1)
                             FATAL("SYSCALL: PTRACE_POKEDATA:  pid=%d  %s", pid, strerror(errno));
                     }
                 }
@@ -430,13 +433,6 @@ handle_syscall(pid_t pid, long syscall, int entering, struct user_regs_struct *r
                 break;
         }
     }
-}
-
-static void
-set_sighandler(int signo, void (*sighandler)(int), struct sigaction *oldact)
-{
-	const struct sigaction sa = { .sa_handler = sighandler };
-	sigaction(signo, &sa, oldact);
 }
 
 
@@ -457,17 +453,17 @@ main(int argc, char **argv)
                 break;
             case 'u':
                 fake_options.uid = strtol(optarg, NULL, 10);
-                fake_options.has_uid = 1;
+                fake_options.has_uid = true;
                 printf("user id: %d\n", fake_options.uid);
                 break;
             case 'g':
                 fake_options.gid = strtol(optarg, NULL, 10);
-                fake_options.has_gid = 1;
+                fake_options.has_gid = true;
                 printf("group id: %d\n", fake_options.gid);
                 break;
             case 'f':
                 strncpy(fake_options.stat_paramfile, optarg, PATH_MAX);
-                fake_options.has_stat = 1;
+                fake_options.has_stat = true;
                 printf("filename for file manipulation: %s\n", fake_options.stat_paramfile);
                 fake_options.stat_list = parse_file_manipulation(fake_options.stat_paramfile, fake_options.stat_list);
                 /* if verbose print parsed manipulation config */
@@ -530,13 +526,13 @@ main(int argc, char **argv)
 
     unsigned int event, sig;
     pid_t pid;
-    int finished = 0;
+    bool finished = false;
     unsigned int restart_sig;
     siginfo_t siginfo;
     long previous_syscall = -1;
     while (!finished) {
 
-        if ((pid = waitpid(-1, &status, __WALL)) < 0)
+        if ((pid = waitpid(-1, &status, __WALL)) == -1)
             FATAL("WAITPID: %s", strerror(errno));
 
         event = (unsigned int) status >> 16;
@@ -551,7 +547,7 @@ main(int argc, char **argv)
         if (WIFEXITED(status)) {
             STATE_INFO("EXITED:", pid, sig);
             if (pid == main_pid)
-                finished = 1;
+                finished = true;
             continue;
         }
 
@@ -564,14 +560,14 @@ main(int argc, char **argv)
                     /* Syscall-stop */
                     //DEBUG("STOP: syscall:  pid=%d\n", pid);
 
-                    if (ptrace(PTRACE_GETREGS, pid, 0, &regs) < 0)
+                    if (ptrace(PTRACE_GETREGS, pid, 0, &regs) == -1)
                         FATAL("STOP: syscall: PTRACE_GETREGS:  pid=%d  %s", pid, strerror(errno));
                     long syscall = regs.orig_rax;
 
-                    int entering = (syscall != previous_syscall) ? 1 : !entering;
+                    bool entering = (syscall != previous_syscall) ? true : !entering;
                     handle_syscall(pid, syscall, entering, &regs, &fake_options);
 
-                    if (ptrace(PTRACE_SETREGS, pid, 0, &regs) < 0)
+                    if (ptrace(PTRACE_SETREGS, pid, 0, &regs) == -1)
                         FATAL("STOP: syscall: PTRACE_SETREGS:  pid=%d  %s", pid, strerror(errno));
 
                     previous_syscall = syscall;
@@ -621,7 +617,7 @@ main(int argc, char **argv)
         }
 
         /* Restart tracing, it wasn't the state we wanted. */
-        if (ptrace(PTRACE_SYSCALL, pid, 0L, restart_sig) < 0) {
+        if (ptrace(PTRACE_SYSCALL, pid, 0L, restart_sig) == -1) {
             FATAL("PTRACE_SYSCALL:  %s", strerror(errno));
         }
 
