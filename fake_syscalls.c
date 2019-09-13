@@ -36,14 +36,10 @@ int verbose = LOG_LEVEL_WARNING;
 
 #define FATAL(...) \
     do { \
-        if (errno == 0) { \
-            exit(EXIT_SUCCESS); \
-        } else { \
-            fprintf(stderr, PROGNAME ": FATAL: " __VA_ARGS__); \
-            fprintf(stderr, "  errno=%d", errno); \
-            fputc('\n', stderr); \
-            exit(EXIT_FAILURE); \
-        } \
+        fprintf(stderr, PROGNAME ": FATAL: " __VA_ARGS__); \
+        fprintf(stderr, "  errno=%d", errno); \
+        fputc('\n', stderr); \
+        exit(EXIT_FAILURE); \
     } while (0)
 
 #define LOG_LEVEL(level, level_name, ...) \
@@ -146,7 +142,7 @@ node parse_file_manipulation(const char *filename, node head)
         fake_stat = empty_fake_stat;
         for (i = 0; i < sizeof(str); i++) {
             switch(str[i]) {
-                case 0: case '#': case '\n': case '\r':
+                case '\0': case '#': case '\n': case '\r':
                     field_end_found = true;
                     next_line = 1;
                     break;
@@ -263,6 +259,23 @@ long redirect_path(pid_t child, const char *path, long stack_register)
     return (long) path_addr;
 }
 
+bool subpath_replace(const char *path, const char *redirect_from, const char *redirect_to, char *dst)
+{
+    bool redirected = false;
+    while(*path != '\0' && *redirect_from != '\0' && *path == *redirect_from) {
+        path++;
+        redirect_from++;
+    }
+    if (*redirect_from == '\0') {
+        /* redirect_from completely found at start of path */
+        /* final redirected path is constructed by redirect_to string + rest of path string */
+        strcpy(dst, redirect_to);
+        strcat(dst, path);
+        redirected = true;
+    }
+    return redirected;
+}
+
 
 typedef struct {
     bool has_uid;
@@ -281,6 +294,7 @@ static void
 handle_syscall(pid_t pid, long syscall, bool entering, struct user_regs_struct *regs, FakeOptions *fake_options)
 {
     DEBUG_LOW("handle_syscall: pid=%d  entering=%d  syscall=%ld\n", pid, entering, syscall);
+    char path_replaced[PATH_MAX];
 
     if (entering) {
 
@@ -295,10 +309,10 @@ handle_syscall(pid_t pid, long syscall, bool entering, struct user_regs_struct *
                     node p;
                     p = fake_options->stat_list;
                     while(p != NULL) {
-                        if (strcmp(path, p->data.path) == 0) {
+                        if (subpath_replace(path, p->data.path, p->data.redirect, path_replaced)) {
                             /* found path match -> enable file open fake */
-                            regs->rdi = redirect_path(pid, p->data.redirect, regs->rsp);
-                            DEBUG("syscall open: redirect=%s\n", p->data.redirect);
+                            regs->rdi = redirect_path(pid, path_replaced, regs->rsp);
+                            DEBUG("syscall open: redirect=%s\n", path_replaced);
                             break;
                         }
                         p = p->next;
@@ -314,10 +328,10 @@ handle_syscall(pid_t pid, long syscall, bool entering, struct user_regs_struct *
                     node p;
                     p = fake_options->stat_list;
                     while(p != NULL) {
-                        if (strcmp(path, p->data.path) == 0) {
+                        if (subpath_replace(path, p->data.path, p->data.redirect, path_replaced)) {
                             /* found path match -> enable file openat fake */
-                            regs->rsi = redirect_path(pid, p->data.redirect, regs->rsp);
-                            DEBUG("syscall openat: redirect=%s\n", p->data.redirect);
+                            regs->rsi = redirect_path(pid, path_replaced, regs->rsp);
+                            DEBUG("syscall openat: redirect=%s\n", path_replaced);
                             break;
                         }
                         p = p->next;
@@ -334,10 +348,10 @@ handle_syscall(pid_t pid, long syscall, bool entering, struct user_regs_struct *
                     node p;
                     p = fake_options->stat_list;
                     while(p != NULL) {
-                        if (strcmp(path, p->data.path) == 0) {
+                        if (subpath_replace(path, p->data.path, p->data.redirect, path_replaced)) {
                             /* found path match -> enable file stat fake */
-                            regs->rdi = redirect_path(pid, p->data.redirect, regs->rsp);
-                            DEBUG("syscall lstat/stat: redirect path=%s\n", p->data.redirect);
+                            regs->rdi = redirect_path(pid, path_replaced, regs->rsp);
+                            DEBUG("syscall lstat/stat: redirect path=%s\n", path_replaced);
                             fake_options->stat_match_found = true;
                             fake_options->stat_match = p;
                             break;
