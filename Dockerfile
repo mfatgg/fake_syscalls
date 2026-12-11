@@ -1,21 +1,14 @@
-FROM ubuntu:18.04
+# Build and test environment, e.g. on a Windows or macOS host.
+# ptrace inside a container needs: docker run --cap-add=SYS_PTRACE ...
+FROM ubuntu:24.04
 
-ENV TERM xterm-256color
-
-# Select simple stable german debian mirror
-RUN echo deb http://de.archive.ubuntu.com/ubuntu/ bionic main universe > /etc/apt/sources.list && \
-    echo deb http://de.archive.ubuntu.com/ubuntu/ bionic-security main universe >> /etc/apt/sources.list && \
-    echo deb http://de.archive.ubuntu.com/ubuntu/ bionic-updates main universe >> /etc/apt/sources.list
-
-# Install needed ubuntu packages
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get -yq install \
-        vim mc build-essential git-core autoconf automake \
-        libcap-dev linux-headers-generic libunwind8-dev liblzma-dev \
-        strace dropbear
+        build-essential python3 git strace && \
+    rm -rf /var/lib/apt/lists/*
 
 RUN useradd -ms /bin/bash fake_syscalls
 USER fake_syscalls
 WORKDIR /home/fake_syscalls
 
-ENTRYPOINT bash
+ENTRYPOINT ["bash"]

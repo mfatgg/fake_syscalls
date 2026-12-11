@@ -1,3 +1,4 @@
 *.o
 fake_syscalls
-
+minimal_strace
+__pycache__/
