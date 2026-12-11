@@ -1,31 +1,18 @@
-IDIR=.
-CC=gcc
-CFLAGS=-I$(IDIR)
+CC ?= gcc
+CFLAGS ?= -std=gnu11 -O2 -g -Wall -Wextra -Wconversion
 
-ODIR=.
-LDIR=.
+all: fake_syscalls minimal_strace
 
-LIBS=#-lm
+fake_syscalls: fake_syscalls.c
+	$(CC) $(CFLAGS) -o $@ $<
 
-_DEPS = fake_syscalls.h
-DEPS = $(patsubst %,$(IDIR)/%,$(_DEPS))
+minimal_strace: minimal_strace.c
+	$(CC) $(CFLAGS) -o $@ $<
 
-_OBJ = fake_syscalls.o
-OBJ = $(patsubst %,$(ODIR)/%,$(_OBJ))
-
-_OBJ_STRACE = minimal_strace.o
-OBJ_STRACE = $(patsubst %,$(ODIR)/%,$(_OBJ_STRACE))
-
-$(ODIR)/%.o: %.c $(DEPS)
-	$(CC) -c -o $@ $< $(CFLAGS)
-
-fake_syscalls: $(OBJ)
-	$(CC) -o $@ $^ $(CFLAGS) $(LIBS)
-
-minimal_strace: $(OBJ_STRACE)
-	$(CC) -o $@ $^ $(CFLAGS) $(LIBS)
-
-.PHONY: clean
+test:
+	python3 -m unittest discover -s tests -v
 
 clean:
-	rm -f $(ODIR)/*.o *~ core $(INCDIR)/*~
+	rm -f fake_syscalls minimal_strace *.o
+
+.PHONY: all test clean

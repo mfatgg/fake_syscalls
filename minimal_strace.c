@@ -1,154 +1,125 @@
-#define _POSIX_C_SOURCE 200112L
+/*
+ * minimal_strace: print every system call of a program and its children.
+ *
+ * The smallest useful ptrace loop: stop at each system-call entry and
+ * exit, ask the kernel which of the two it is, print it. One line per
+ * call on stderr:
+ *
+ *     [pid] nr(arg0, arg1, arg2, arg3, arg4, arg5) = result
+ *
+ * Calls are shown by number (see `ausyscall --dump` or
+ * /usr/include/asm/unistd_64.h for the names). Linux 5.3 or newer.
+ */
+#define _GNU_SOURCE
 
-/* C standard library */
-#include <string.h>
 #include <errno.h>
-#include <stdio.h>
-#include <stddef.h>
-#include <stdlib.h>
-#include <assert.h>
-
-/* POSIX */
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
-#include <sys/user.h>
-#include <sys/wait.h>
-#include <sys/stat.h>
 
-/* Linux */
-#include <syscall.h>
 #include <sys/ptrace.h>
-#include <sys/reg.h>
-#include <linux/limits.h>
+#include <sys/wait.h>
 
-#define FATAL(...) \
-    do { \
-        if (errno == 0) { \
-            exit(EXIT_SUCCESS); \
-        } else { \
-            fprintf(stderr, "fake_syscalls: FATAL: " __VA_ARGS__); \
-            fprintf(stderr, "  errno=%d", errno); \
-            fputc('\n', stderr); \
-            exit(EXIT_FAILURE); \
-        } \
-    } while (0)
+#define PROGNAME "minimal_strace"
+#define EXIT_TOOL_ERROR 125
+#define EXIT_CANNOT_EXEC 127
 
-#define DEBUG(...) \
-    do { \
-        fprintf(stderr, "fake_syscalls: DEBUG: " __VA_ARGS__); \
-    } while (0)
-
-void print_help(void)
+static void die(const char *what)
 {
-    printf("Usage:\n");
-    printf("  minimal_strace <program_to_run> [program_options]\n");
-    return;
+    fprintf(stderr, PROGNAME ": %s: %s\n", what, strerror(errno));
+    exit(EXIT_TOOL_ERROR);
 }
 
-int handle_syscall(pid_t pid)
+static pid_t start_program(char **argv)
 {
-    /* Gather system call arguments */
-    long syscall = ptrace(PTRACE_PEEKUSER, pid, sizeof(long)*ORIG_RAX, 0);
-    if (syscall == -1)
-        FATAL("handle_syscall: pid=%d  %s", pid, strerror(errno));
+    pid_t pid = fork();
+    int status;
 
-    DEBUG("handle_syscall: pid=%d  syscall=%ld\n", pid, syscall);
+    if (pid == -1)
+        die("fork");
+    if (pid == 0) {
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) == -1)
+            _exit(EXIT_TOOL_ERROR);
+        raise(SIGSTOP);                 /* wait until the tracer is ready */
+        execvp(argv[0], argv);
+        fprintf(stderr, PROGNAME ": cannot run %s: %s\n", argv[0],
+                strerror(errno));
+        _exit(EXIT_CANNOT_EXEC);
+    }
+    if (waitpid(pid, &status, 0) == -1 || !WIFSTOPPED(status))
+        die("waitpid");
+    if (ptrace(PTRACE_SETOPTIONS, pid, NULL,
+               PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEFORK
+               | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE
+               | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL) == -1)
+        die("PTRACE_SETOPTIONS");
+    if (ptrace(PTRACE_SYSCALL, pid, NULL, NULL) == -1)
+        die("PTRACE_SYSCALL");
+    return pid;
 }
 
-int
-main(int argc, char **argv)
+static void print_syscall_stop(pid_t pid)
 {
-    int opt;
+    struct __ptrace_syscall_info info;
 
-    int orig_argc = argc;
-    int index;
-    for (index = 0; index < argc; index++)
-        printf ("Orig argument idx=%d  %s\n", index, argv[index]);
+    if (ptrace(PTRACE_GET_SYSCALL_INFO, pid, (void *) sizeof info, &info) == -1)
+        return;
+    if (info.op == PTRACE_SYSCALL_INFO_ENTRY) {
+        fprintf(stderr, "[%d] %llu(", pid, (unsigned long long) info.entry.nr);
+        for (int i = 0; i < 6; i++)
+            fprintf(stderr, "%s0x%llx", i ? ", " : "",
+                    (unsigned long long) info.entry.args[i]);
+        fprintf(stderr, ")\n");
+    } else if (info.op == PTRACE_SYSCALL_INFO_EXIT) {
+        fprintf(stderr, "[%d]  = %lld\n", pid, (long long) info.exit.rval);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    pid_t main_pid;
 
     if (argc < 2) {
-        print_help();
-        FATAL("too few arguments: %d", argc-1);
+        fprintf(stderr, "Usage: " PROGNAME " program [args]\n");
+        return EXIT_TOOL_ERROR;
     }
+    main_pid = start_program(argv + 1);
 
-    //int index;
-    for (index = 1; index < orig_argc; index++)
-        printf ("Non-option argument idx=%d  %s\n", index, argv[index]);
+    for (;;) {
+        int status, sig, deliver = 0;
+        siginfo_t siginfo;
+        pid_t pid = waitpid(-1, &status, __WALL);
 
-    pid_t main_pid = fork();
-    switch (main_pid) {
-        case -1: /* error */
-            FATAL("%s", strerror(errno));
-        case 0:  /* child */
-            ptrace(PTRACE_TRACEME, 0, 0, 0);
-            execvp(argv[1], argv + 1);
-            FATAL("Child: %s", strerror(errno));
-    }
-
-    /* parent */
-    int status;
-    struct user_regs_struct regs;
-
-    pid_t main_pid2 = waitpid(main_pid, &status, 0); // sync with PTRACE_TRACEME
-    assert(main_pid == main_pid2);
-    assert(WIFSTOPPED(status));
-    ptrace(PTRACE_SETOPTIONS, main_pid, 0,
-        PTRACE_O_TRACESYSGOOD |
-        PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK |
-        PTRACE_O_EXITKILL);
-    ptrace(PTRACE_GETREGS, main_pid, 0L, &regs);
-    assert(regs.orig_rax == SYS_execve);
-    ptrace(PTRACE_SYSCALL, main_pid, 0L, 0L);
-    DEBUG("main_pid=%d", main_pid);
-
-    int event, sig;
-    pid_t pid;
-    int finished = 0;
-    siginfo_t sig_data;
-    int signal_to_deliver;
-    while (!finished) {
-
-        if ((pid = waitpid(-1, &status, __WALL)) == -1)
-            FATAL("waitpid: %s", strerror(errno));
-
-        event = status >> 16;
-        sig = WSTOPSIG(status);
-        signal_to_deliver = 0L;
-
-        DEBUG("waitpid:  pid=%d  event=%d  sig=%d\n", pid, event, sig & 0x7f);
-
-        if (WIFEXITED(status)) {
-			continue;
-		}
-
-		if (WIFSTOPPED(status) && sig) {
-            if (sig == (0x80 | SIGTRAP)) {
-                /* Syscall-stop */
-                DEBUG("STOP: syscall\n");
-			    handle_syscall(pid);
-            }
-            else if ((sig == SIGTRAP) && event) {
-                /* PTRACE_event stop */
-                DEBUG("STOP: ptrace-event:  event=%d\n", event);
-            }
-            else {
-                /* Signal-delivery-stop */
-                signal_to_deliver = sig;
-                DEBUG("STOP: signal-delivery:  signal=%d\n", signal_to_deliver);
-                switch(signal_to_deliver) {
-                    case SIGCHLD: case SIGSTOP: case SIGTRAP:
-                        signal_to_deliver = 0L;
-                        break;
-                }
-            }
-        }
-
-        /* Restart tracing, it wasn't the state we wanted. */
-        if (ptrace(PTRACE_SYSCALL, pid, 0L, signal_to_deliver) < 0) {
-            /*if (errno == ESRCH) {
+        if (pid == -1) {
+            if (errno == EINTR)
                 continue;
-            }*/
-            FATAL("syscall: PTRACE_SYSCALL:  %s", strerror(errno));
+            die("waitpid");
         }
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            if (pid != main_pid)
+                continue;
+            return WIFEXITED(status) ? WEXITSTATUS(status)
+                                     : 128 + WTERMSIG(status);
+        }
+        if (!WIFSTOPPED(status))
+            continue;
 
+        sig = WSTOPSIG(status);
+        if (sig == (SIGTRAP | 0x80)) {
+            print_syscall_stop(pid);
+        } else if (status >> 16 != 0) {
+            /* fork, vfork, clone or exec event: nothing to print */
+        } else if (sig == SIGSTOP
+                   && ptrace(PTRACE_GETSIGINFO, pid, NULL, &siginfo) == 0
+                   && siginfo.si_pid == 0) {
+            /* first stop of a new child: queued by the kernel, no sender */
+        } else if (ptrace(PTRACE_GETSIGINFO, pid, NULL, &siginfo) == 0) {
+            deliver = sig;              /* ordinary signal: pass it on */
+        }
+        if (ptrace(PTRACE_SYSCALL, pid, NULL, (void *) (long) deliver) == -1
+            && errno != ESRCH)
+            die("PTRACE_SYSCALL");
     }
 }
