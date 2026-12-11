@@ -152,4 +152,4 @@ correctly. For real work use strace.
 
 ## Licence
 
-None chosen yet. Until one is added, all rights reserved.
+MIT, see [LICENSE](LICENSE).
