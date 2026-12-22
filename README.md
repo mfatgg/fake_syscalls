@@ -150,6 +150,10 @@ correctly. For real work use strace.
   exit status passed on; strict rules-file parser; memory errors fixed;
   tests added.
 
+## Author
+
+János Naumann, [asknau.com](https://asknau.com/en/work/).
+
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
